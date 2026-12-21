@@ -32,7 +32,7 @@ import org.geysermc.api.util.BedrockPlatform;
 import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.entity.type.player.AvatarEntity;
 import org.geysermc.geyser.netease.packet.NeteaseConfirmSkinPacket;
-import org.geysermc.geyser.netease.skin.NeteaseSkinUidCache;
+import org.geysermc.geyser.netease.skin.NeteaseSkinUid;
 import org.geysermc.geyser.session.GeyserSession;
 
 import java.awt.*;
@@ -142,8 +142,15 @@ public class PlayerListUtils {
         NeteaseConfirmSkinPacket confirmSkinPacket = new NeteaseConfirmSkinPacket();
         confirmSkinPacket.getEntries().add(new NeteaseConfirmSkinPacket.SkinEntry(
                 true, entry.getUuid(), image.getImage(),
-                String.valueOf(NeteaseSkinUidCache.get(entry.getUuid())), geometry));
+                String.valueOf(skinUid(session, entry.getUuid())), geometry));
         session.sendUpstreamPacket(confirmSkinPacket);
+    }
+
+    static long skinUid(GeyserSession viewer, UUID uuid) {
+        // Own entries use the Bedrock UUID. Other entries use the Java UUID in the session registry.
+        GeyserSession owner = uuid.equals(viewer.getAuthData().uuid())
+                ? viewer : viewer.getGeyser().connectionByUuid(uuid);
+        return NeteaseSkinUid.resolve(uuid, owner == null || owner.isClosed() ? 0 : owner.getNeteaseSkinUid());
     }
 
     /**

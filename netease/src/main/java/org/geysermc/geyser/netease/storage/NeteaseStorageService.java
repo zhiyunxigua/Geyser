@@ -37,7 +37,13 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 public final class NeteaseStorageService {
@@ -45,7 +51,7 @@ public final class NeteaseStorageService {
 
     private final Map<Integer, String> optionalPacks = new ConcurrentHashMap<>();
     private volatile @Nullable HikariDataSource dataSource;
-    private volatile @Nullable JedisPool jedisPool;
+    private volatile @Nullable RedisLookup redis;
 
     public void initOptionalPacksDatabase(String jdbcUrl, String user, String password,
                                           Consumer<String> infoLogger, Consumer<String> warnLogger) {
@@ -90,30 +96,31 @@ public final class NeteaseStorageService {
             config.setMaxTotal(20);
             config.setMaxIdle(20);
             config.setMinIdle(2);
-            config.setMaxWaitMillis(3000);
+            config.setMaxWaitMillis(250);
             config.setTestWhileIdle(true);
             config.setTimeBetweenEvictionRunsMillis(30000);
             config.setMinEvictableIdleTimeMillis(60000);
             config.setNumTestsPerEvictionRun(-1);
 
-            int timeout = 2000;
-            if (password == null || password.isBlank()) {
-                this.jedisPool = new JedisPool(config, host, port, timeout);
-            } else {
-                this.jedisPool = new JedisPool(config, host, port, timeout, password);
-            }
+            int timeout = 1000;
+            JedisPool pool = password == null || password.isBlank()
+                    ? new JedisPool(config, host, port, timeout)
+                    : new JedisPool(config, host, port, timeout, password);
+            this.redis = new RedisLookup(pool, warnLogger);
         } catch (Exception e) {
             warnLogger.accept("Redis 连接池初始化失败: " + e.getMessage());
         }
     }
 
-    public @Nullable String getPlayerOptionalPackIds(UUID playerUuid) {
-        JedisPool pool = this.jedisPool;
-        if (pool == null) {
-            return null;
-        }
-        try (Jedis jedis = pool.getResource()) {
-            return jedis.get(OPTIONAL_PACK_REDIS_PREFIX + playerUuid);
+    public CompletableFuture<String> getPlayerOptionalPackIdsAsync(UUID playerUuid) {
+        RedisLookup lookup = redis;
+        return lookup == null ? CompletableFuture.completedFuture("") : lookup.get(playerUuid);
+    }
+
+    public void cacheUoa(UUID uuid, String endpoint, String ip) {
+        RedisLookup lookup = redis;
+        if (lookup != null) {
+            lookup.cacheUoa(uuid, endpoint, ip);
         }
     }
 
@@ -122,7 +129,8 @@ public final class NeteaseStorageService {
     }
 
     public @Nullable JedisPool getJedisPool() {
-        return jedisPool;
+        RedisLookup lookup = redis;
+        return lookup == null ? null : lookup.pool;
     }
 
     public @Nullable HikariDataSource getDataSource() {
@@ -135,9 +143,91 @@ public final class NeteaseStorageService {
     }
 
     private void closeRedis() {
-        JedisPool pool = this.jedisPool;
-        this.jedisPool = null;
-        if (pool != null) {
+        RedisLookup lookup = redis;
+        this.redis = null;
+        if (lookup != null) {
+            lookup.close();
+        }
+    }
+
+    // A lookup belongs to one pool generation. Queued work must never use a reloaded pool.
+    static final class RedisLookup implements AutoCloseable {
+        private final JedisPool pool;
+        private final Consumer<String> warnLogger;
+        private final AtomicLong nextWarning = new AtomicLong();
+        private final ThreadPoolExecutor workers = new ThreadPoolExecutor(8, 8, 30, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(128), runnable -> {
+                    Thread thread = new Thread(runnable, "Geyser NetEase optional packs");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+
+        RedisLookup(JedisPool pool, Consumer<String> warnLogger) {
+            this.pool = pool;
+            this.warnLogger = warnLogger;
+            workers.allowCoreThreadTimeOut(true);
+        }
+
+        CompletableFuture<String> get(UUID uuid) {
+            try {
+                // Include queue time in the deadline. Never run blocking I/O on the caller.
+                return CompletableFuture.supplyAsync(() -> {
+                    if (workers.isShutdown()) {
+                        return "";
+                    }
+                    try (Jedis jedis = pool.getResource()) {
+                        String value = jedis.get(OPTIONAL_PACK_REDIS_PREFIX + uuid);
+                        return value == null || workers.isShutdown() ? "" : value;
+                    }
+                }, workers).orTimeout(1, TimeUnit.SECONDS).exceptionally(this::fallback);
+            } catch (RejectedExecutionException busy) {
+                return CompletableFuture.completedFuture(fallback(busy));
+            }
+        }
+
+        void cacheUoa(UUID uuid, String endpoint, String ip) {
+            try {
+                workers.execute(() -> {
+                    if (workers.isShutdown()) {
+                        return;
+                    }
+                    String key = "UoaIp:" + uuid;
+                    try (Jedis jedis = pool.getResource()) {
+                        jedis.select(12);
+                        try (var tx = jedis.multi()) {
+                            tx.hset(key, endpoint, ip);
+                            tx.expire(key, 86400);
+                            tx.exec();
+                        } finally {
+                            jedis.select(0);
+                        }
+                    } catch (RuntimeException failure) {
+                        warn("UOA Redis 写入失败", failure);
+                    }
+                });
+            } catch (RejectedExecutionException busy) {
+                warn("UOA Redis 队列已满", busy);
+            }
+        }
+
+        private String fallback(Throwable failure) {
+            warn("自选资源包 Redis 查询失败，跳过自选包并继续登录", failure);
+            return "";
+        }
+
+        private void warn(String message, Throwable failure) {
+            long now = System.currentTimeMillis();
+            long next = nextWarning.get();
+            if (!workers.isShutdown() && now >= next && nextWarning.compareAndSet(next, now + 30_000)) {
+                Throwable cause = failure.getCause() == null ? failure : failure.getCause();
+                warnLogger.accept(message + "（"
+                        + cause.getClass().getSimpleName() + "）");
+            }
+        }
+
+        @Override
+        public void close() {
+            workers.shutdown();
             pool.close();
         }
     }

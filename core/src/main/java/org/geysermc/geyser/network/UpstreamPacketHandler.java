@@ -104,6 +104,7 @@ public class UpstreamPacketHandler extends LoggingPacketHandler implements Netea
     private boolean currentlySendingChunks = false;
     private SessionLoadResourcePacksEventImpl resourcePackLoadEvent;
     private SessionLoadOptionalResourcePacksEventImpl optionalResourcePacksEvent;
+    private boolean optionalPacksPending;
     private SessionLoadBehaviorPacksEventImpl behaviorPackLoadEvent;
 
     public UpstreamPacketHandler(GeyserImpl geyser, GeyserSession session) {
@@ -254,9 +255,32 @@ public class UpstreamPacketHandler extends LoggingPacketHandler implements Netea
         resourcePacksInfo.getResourcePackInfos().addAll(this.resourcePackLoadEvent.infoPacketEntries());
 
         if (geyser.config().netease().optionalPacks().enableOptionalPacks()) {
+            optionalPacksPending = true;
+            var eventLoop = session.getUpstream().getSession().getPeer().getChannel().eventLoop();
+            geyser.getNeteaseStorage().getPlayerOptionalPackIdsAsync(session.getAuthData().uuid())
+                    .thenAcceptAsync(packs -> {
+                        if (session.isClosed() || session.getUpstream().isClosed()
+                                || geyser.isShuttingDown() || geyser.isReloading()) {
+                            return;
+                        }
+                        optionalPacksPending = false;
+                        try {
+                            sendResourcePacksInfo(resourcePacksInfo, packs);
+                        } catch (RuntimeException e) {
+                            geyser.getLogger().error("Failed to prepare NetEase resource packs", e);
+                            session.disconnect("disconnectionScreen.resourcePack");
+                        }
+                    }, eventLoop);
+            return PacketSignal.HANDLED;
+        }
+        return sendResourcePacksInfo(resourcePacksInfo, null);
+    }
+
+    private PacketSignal sendResourcePacksInfo(ResourcePacksInfoPacket resourcePacksInfo, String packs) {
+        // null means the feature is disabled. An empty selection still fires the optional pack event.
+        if (packs != null) {
             this.optionalResourcePacksEvent = new SessionLoadOptionalResourcePacksEventImpl(session);
-            String packs = geyser.getNeteaseStorage().getPlayerOptionalPackIds(session.getAuthData().uuid());
-            if (packs != null && !packs.isBlank()) {
+            if (!packs.isBlank()) {
                 Map<UUID, ResourcePackHolder> optionalPackMap = Registries.OPTIONAL_RESOURCE_PACKS.get();
                 Map<Integer, String> idToUuid = geyser.getNeteaseStorage().getOptionalPacks();
                 for (String rawPackId : packs.split(",")) {
@@ -301,6 +325,9 @@ public class UpstreamPacketHandler extends LoggingPacketHandler implements Netea
 
     @Override
     public PacketSignal handle(ResourcePackClientResponsePacket packet) {
+        if (optionalPacksPending) {
+            return PacketSignal.HANDLED;
+        }
         if (session.getUpstream().isClosed() || session.isClosed()) {
             return PacketSignal.HANDLED;
         }
@@ -401,6 +428,9 @@ public class UpstreamPacketHandler extends LoggingPacketHandler implements Netea
 
     @Override
     public PacketSignal handle(ResourcePackChunkRequestPacket packet) {
+        if (optionalPacksPending) {
+            return PacketSignal.HANDLED;
+        }
         if (session.getUpstream().isClosed() || session.isClosed()) {
             return PacketSignal.HANDLED;
         }

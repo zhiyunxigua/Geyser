@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2019-2026 GeyserMC. http://geysermc.org
+ * Copyright (c) 2025 GeyserMC. http://geysermc.org
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -23,31 +23,34 @@
  * @link https://github.com/GeyserMC/Geyser
  */
 
-package org.geysermc.geyser.netease.skin;
+package org.geysermc.geyser.util;
 
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+public class UoaUtils {
+    public static class UoaResult {
+        private String realSourceIp;
+        private int realSourcePort;
 
-public final class NeteaseSkinUidCache {
-    private static final ConcurrentMap<UUID, Long> UIDS = new ConcurrentHashMap<>();
-
-    public static void put(UUID uuid, long uid) {
-        UIDS.put(uuid, normalize(uuid, uid));
-    }
-
-    public static long get(UUID uuid) {
-        return UIDS.computeIfAbsent(uuid, key -> normalize(key, 0));
-    }
-
-    private static long normalize(UUID uuid, long uid) {
-        if (uid > 0) {
-            return uid;
+        public UoaResult() {
+            // 默认构造函数，JNI 代码中使用 NewObject 调用
         }
-        int hash = uuid.toString().replace("-", "").hashCode();
-        return hash == Integer.MIN_VALUE ? Integer.MAX_VALUE : Math.abs(hash);
-    }
 
-    private NeteaseSkinUidCache() {
+        public String getRealSourceIp() {
+            return realSourceIp;
+        }
+
+        public void setRealSourceIp(String realSourceIp) {
+            this.realSourceIp = realSourceIp;
+        }
+
+        public int getRealSourcePort() {
+            return realSourcePort;
+        }
+
+        public void setRealSourcePort(int realSourcePort) {
+            this.realSourcePort = realSourcePort;
+        }
+        public String toString() {
+            return "realSourceIp:" + realSourceIp + ", realSourcePort:" + realSourcePort;
+        }
     }
 }

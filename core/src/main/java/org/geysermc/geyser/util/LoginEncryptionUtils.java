@@ -42,7 +42,7 @@ import org.geysermc.cumulus.response.result.FormResponseResult;
 import org.geysermc.cumulus.response.result.ValidFormResponseResult;
 import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.netease.auth.NeteaseLoginChain;
-import org.geysermc.geyser.netease.skin.NeteaseSkinUidCache;
+import org.geysermc.geyser.netease.uoa.UoaResolver;
 import org.geysermc.geyser.session.GeyserSession;
 import org.geysermc.geyser.session.auth.AuthData;
 import org.geysermc.geyser.session.auth.BedrockClientData;
@@ -127,7 +127,18 @@ public class LoginEncryptionUtils {
             if (xuid == null || xuid.isEmpty()) {
                 playerUuid = UUID.nameUUIDFromBytes(extraData.displayName.getBytes(StandardCharsets.UTF_8));
             }
-            NeteaseSkinUidCache.put(playerUuid, login.uid());
+            var resolver = geyser.getUoaResolver();
+            var upstream = session.getUpstream();
+            if (resolver != null && !upstream.getSession().isSubClient()) {
+                InetSocketAddress source = upstream.getAddress();
+                InetSocketAddress real = resolver.resolve(upstream.getSession().getPeer().getChannel());
+                if (real != null) {
+                    upstream.setInetAddress(real);
+                    geyser.getNeteaseStorage().cacheUoa(playerUuid,
+                            UoaResolver.literal(source) + ":" + source.getPort(), UoaResolver.literal(real));
+                }
+            }
+            session.setNeteaseSkinUid(login.uid());
             session.setAuthData(new AuthData(extraData.displayName, playerUuid, xuid == null ? "" : xuid, issuedAt, extraData.minecraftId));
 
             try {
