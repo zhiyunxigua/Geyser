@@ -51,8 +51,12 @@ public class JavaSetHealthTranslator extends PacketTranslator<ClientboundSetHeal
             session.sendDownstreamGamePacket(new ServerboundClientCommandPacket(ClientCommand.RESPAWN));
         }
 
-        if (oldHealth <= 0f && Math.ceil(packet.getHealth()) > 0f) {
+        // A normal respawn already restored the entity's health before this update.
+        if (packet.getHealth() > 0f) {
             session.clearDeathRespawnRequest();
+        }
+
+        if (oldHealth <= 0f && Math.ceil(packet.getHealth()) > 0f) {
             // Needed as of 1.18.30 (tested with a totem of undying on SPIGOT 1.12.2
             // This shouldn't be triggered on a proper respawn because JavaSetHealthTranslator sets the health back to 20
             // https://github.com/GeyserMC/Geyser/issues/2957

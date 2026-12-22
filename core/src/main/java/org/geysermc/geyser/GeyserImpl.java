@@ -84,6 +84,7 @@ import org.geysermc.geyser.level.BedrockDimension;
 import org.geysermc.geyser.level.WorldManager;
 import org.geysermc.geyser.network.GameProtocol;
 import org.geysermc.geyser.netease.storage.NeteaseStorageService;
+import org.geysermc.geyser.netease.uoa.UoaResolver;
 import org.geysermc.geyser.network.netty.GeyserServer;
 import org.geysermc.geyser.pack.url.GeyserUrlPackCodec;
 import org.geysermc.geyser.ping.GeyserLegacyPingPassthrough;
@@ -309,6 +310,9 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
     @Getter
     private final NeteaseStorageService neteaseStorage = new NeteaseStorageService();
 
+    @Getter
+    private UoaResolver uoaResolver;
+
     private void startInstance() {
         this.scheduledThread = Executors.newSingleThreadScheduledExecutor(new DefaultThreadFactory("Geyser Scheduled Thread"));
 
@@ -321,6 +325,12 @@ public class GeyserImpl implements GeyserApi, EventRegistrar {
 
         GeyserLogger logger = bootstrap.getGeyserLogger();
         GeyserConfig config = bootstrap.config();
+
+        boolean forwarded = config.advanced().bedrock().useHaproxyProtocol()
+                || config.advanced().bedrock().useWaterdogpeForwarding();
+        uoaResolver = !forwarded && System.getProperty("os.name", "").equalsIgnoreCase("Linux")
+                && Boolean.parseBoolean(System.getProperty("geyser.netease.uoa", "true"))
+                ? UoaResolver.load(logger::info, logger::warning) : null;
 
         ScoreboardUpdater.init();
 

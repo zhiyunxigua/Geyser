@@ -532,6 +532,8 @@ public class GeyserSession implements GeyserConnection, GeyserCommandSource {
     private Pair<CraftingRecipeData, GeyserRecipe> lastCreatedRecipe = null; // TODO try to prevent sending duplicate recipes
     private final AtomicInteger lastRecipeNetId;
     private boolean deathRespawnRequested = false;
+    @Setter
+    private long neteaseSkinUid;
 
     /**
      * Saves a list of all stonecutter recipes, for use in a stonecutter inventory.
