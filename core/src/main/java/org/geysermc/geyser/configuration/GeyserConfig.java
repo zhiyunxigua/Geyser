@@ -549,6 +549,12 @@ public interface GeyserConfig {
         @DefaultBoolean(false)
         boolean useEncryptedPackDirectories();
 
+        @Comment("""
+                NetEase client resource pack chunk send delay in milliseconds.
+                Set to 0 or negative to disable throttling. Recommended value is 200 if clients get stuck downloading resource packs.""")
+        @DefaultNumeric(200)
+        int resourcePackChunkSendDelayMs();
+
         @Comment("Optional resource pack settings")
         OptionalPacksConfig optionalPacks();
 

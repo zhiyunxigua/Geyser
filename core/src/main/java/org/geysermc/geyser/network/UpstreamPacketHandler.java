@@ -34,6 +34,7 @@ import org.cloudburstmc.protocol.bedrock.data.PacketCompressionAlgorithm;
 import org.cloudburstmc.protocol.bedrock.data.ResourcePackType;
 import org.cloudburstmc.protocol.bedrock.netty.codec.compression.CompressionStrategy;
 import org.cloudburstmc.protocol.bedrock.netty.codec.compression.SimpleCompressionStrategy;
+import org.cloudburstmc.protocol.bedrock.netty.codec.compression.ZlibCompression;
 import org.cloudburstmc.protocol.bedrock.packet.BedrockPacket;
 import org.cloudburstmc.protocol.bedrock.packet.LoginPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ModalFormResponsePacket;
@@ -49,6 +50,7 @@ import org.cloudburstmc.protocol.bedrock.packet.ResourcePackStackPacket;
 import org.cloudburstmc.protocol.bedrock.packet.ResourcePacksInfoPacket;
 import org.cloudburstmc.protocol.bedrock.packet.SetTitlePacket;
 import org.cloudburstmc.protocol.common.PacketSignal;
+import org.cloudburstmc.protocol.common.util.Zlib;
 import org.geysermc.api.util.BedrockPlatform;
 import org.geysermc.geyser.Constants;
 import org.geysermc.geyser.GeyserImpl;
@@ -61,7 +63,7 @@ import org.geysermc.geyser.api.pack.option.ResourcePackOption;
 import org.geysermc.geyser.event.type.SessionLoadBehaviorPacksEventImpl;
 import org.geysermc.geyser.event.type.SessionLoadOptionalResourcePacksEventImpl;
 import org.geysermc.geyser.event.type.SessionLoadResourcePacksEventImpl;
-import org.geysermc.geyser.netease.codec.NeteaseCompression;
+import org.geysermc.geyser.netease.NeteaseResourcePackChunkThrottle;
 import org.geysermc.geyser.netease.packet.NeteasePacketHandler;
 import org.geysermc.geyser.netease.packet.NeteasePythonRpcPacket;
 import org.geysermc.geyser.pack.GeyserResourcePack;
@@ -95,7 +97,7 @@ public class UpstreamPacketHandler extends LoggingPacketHandler implements Netea
 
     private boolean networkSettingsRequested = false;
     private boolean receivedLoginPacket = false;
-    private boolean finishedResourcePackSending = false;
+    private volatile boolean finishedResourcePackSending = false;
     private final Deque<String> packsToSend = new ArrayDeque<>();
     private final CompressionStrategy compressionStrategy;
     // Avoid overloading consoles when downloading larger resource packs
@@ -109,8 +111,9 @@ public class UpstreamPacketHandler extends LoggingPacketHandler implements Netea
     public UpstreamPacketHandler(GeyserImpl geyser, GeyserSession session) {
         super(geyser, session);
 
-        this.compressionStrategy = new SimpleCompressionStrategy(new NeteaseCompression(true,
-                this.geyser.config().advanced().bedrock().compressionLevel()));
+        ZlibCompression compression = new ZlibCompression(Zlib.RAW);
+        compression.setLevel(this.geyser.config().advanced().bedrock().compressionLevel());
+        this.compressionStrategy = new SimpleCompressionStrategy(compression);
     }
 
     private PacketSignal translateAndDefault(BedrockPacket packet) {
@@ -326,10 +329,18 @@ public class UpstreamPacketHandler extends LoggingPacketHandler implements Netea
                 // Bedrock clients can send empty "send_packs" responses, in which case we shouldn't send anything back
                 if (!packet.getPackIds().isEmpty()) {
                     // Keep the client's order within each category, but download regular packs before optional and behavior packs.
-                    packsToSend.addAll(packet.getPackIds().stream()
+                    var orderedPackIds = packet.getPackIds().stream()
                         .sorted(Comparator.comparingInt(this::resourcePackDownloadOrder))
-                        .toList());
-                    sendPackDataInfo(packsToSend.pop());
+                        .toList();
+                    session.executeInEventLoop(() -> {
+                        if (session.getUpstream().isClosed() || session.isClosed() || finishedResourcePackSending) {
+                            return;
+                        }
+                        packsToSend.addAll(orderedPackIds);
+                        if (!packsToSend.isEmpty()) {
+                            sendPackDataInfo(packsToSend.pop());
+                        }
+                    });
                     return PacketSignal.HANDLED;
                 }
             }
@@ -407,15 +418,20 @@ public class UpstreamPacketHandler extends LoggingPacketHandler implements Netea
 
         // Resolve some console pack downloading issues.
         // See <https://github.com/PowerNukkitX/PowerNukkitX/pull/1997> for reference
-        chunkRequestQueue.add(packet);
-        if (isConsole()) {
-            if (!currentlySendingChunks) {
-                currentlySendingChunks = true;
+        session.executeInEventLoop(() -> {
+            if (session.getUpstream().isClosed() || session.isClosed()) {
+                return;
+            }
+            chunkRequestQueue.add(packet);
+            if (shouldThrottleResourcePackChunks()) {
+                if (!currentlySendingChunks) {
+                    currentlySendingChunks = true;
+                    processNextChunk();
+                }
+            } else {
                 processNextChunk();
             }
-        } else {
-            processNextChunk();
-        }
+        });
         return PacketSignal.HANDLED;
     }
 
@@ -471,11 +487,11 @@ public class UpstreamPacketHandler extends LoggingPacketHandler implements Netea
 
         data.setData(Unpooled.wrappedBuffer(packData));
 
-        if (isConsole()) {
+        if (shouldThrottleResourcePackChunks()) {
             // Also flushes packets
             // Avoids bursting slower / delayed clients
             session.sendUpstreamPacketImmediately(data);
-            session.scheduleInEventLoop(this::processNextChunk, PACKET_SEND_DELAY, TimeUnit.MILLISECONDS);
+            session.scheduleInEventLoop(this::processNextChunk, resourcePackChunkSendDelayMs(), TimeUnit.MILLISECONDS);
         } else {
             session.sendUpstreamPacket(data);
         }
@@ -578,6 +594,16 @@ public class UpstreamPacketHandler extends LoggingPacketHandler implements Netea
         data.setPremium(false);
 
         session.sendUpstreamPacket(data);
+    }
+
+    private boolean shouldThrottleResourcePackChunks() {
+        return NeteaseResourcePackChunkThrottle.shouldThrottle(
+            geyser.config().netease().resourcePackChunkSendDelayMs(), isConsole());
+    }
+
+    private int resourcePackChunkSendDelayMs() {
+        return NeteaseResourcePackChunkThrottle.chunkSendDelayMs(
+            geyser.config().netease().resourcePackChunkSendDelayMs(), isConsole(), PACKET_SEND_DELAY);
     }
 
     private boolean isConsole() {
